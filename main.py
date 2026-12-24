@@ -3,7 +3,7 @@ from pydantic import BaseModel, EmailStr
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer
 from datetime import datetime, timedelta
-from jose import JWTError, jwt,ExpiredSignatureError
+from jose import JWTError, jwt, ExpiredSignatureError
 
 import psycopg2
 import os
@@ -32,7 +32,7 @@ SECRET_KEY = os.getenv("SECRET_KEY")
 ALGORITHM = os.getenv("ALGORITHM", "HS256")
 
 # ✅ Role-based token expiry
-ACCESS_TOKEN_EXPIRE_MINUTES_CITIZEN = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES_CITIZEN", 1))      # 7 days
+ACCESS_TOKEN_EXPIRE_MINUTES_CITIZEN = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES_CITIZEN", 1))          # 7 days
 ACCESS_TOKEN_EXPIRE_MINUTES_AUTHORITY = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES_AUTHORITY", 30))     # 30 min
 ACCESS_TOKEN_EXPIRE_MINUTES_SUPERADMIN = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES_SUPERADMIN", 30))   # 30 min
 
@@ -60,7 +60,6 @@ def create_access_token(data: dict, role: str = "citizen"):
     """Create JWT token with role-based expiry"""
     to_encode = data.copy()
 
-    # ✅ Choose expiry based on role
     if role == "citizen":
         minutes = ACCESS_TOKEN_EXPIRE_MINUTES_CITIZEN
     elif role == "authority":
@@ -82,19 +81,18 @@ def verify_token(token: str) -> dict:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         return payload
     except ExpiredSignatureError:
-        # 🔴 Token was valid but expired
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token expired",
             headers={"WWW-Authenticate": "Bearer"},
         )
     except JWTError:
-        # 🔴 Token is malformed / wrong signature
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
 # ✅ Rate Limiting Setup (per-user, IP fallback)
 def get_rate_limit_key(request: Request) -> str:
     """Rate limit by user ID from JWT, fallback to IP."""
@@ -110,10 +108,7 @@ limiter = Limiter(key_func=get_rate_limit_key)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# CORS: allow the local Vite Authority Dashboard during development.
-# Vite normally runs on http://localhost:5173.
-# Port 4173 is included for `vite preview` if you use it.
-# Add your deployed dashboard URL to DASHBOARD_ORIGINS in Render later.
+# CORS
 _dashboard_origins = [
     origin.strip()
     for origin in os.getenv("DASHBOARD_ORIGINS", "").split(",")
@@ -188,7 +183,7 @@ def get_db():
 
 async def get_current_user(token: str = Depends(oauth2_scheme)):
     """Dependency to get current authenticated user"""
-    payload = verify_token(token)  # Will raise if invalid/expired
+    payload = verify_token(token)
     return payload
 
 async def get_current_authority(user: dict = Depends(get_current_user)):
@@ -197,6 +192,15 @@ async def get_current_authority(user: dict = Depends(get_current_user)):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only authorities can access this resource"
+        )
+    return user
+
+async def get_current_super_admin(user: dict = Depends(get_current_user)):
+    """Dependency to ensure user is an authorized Super Admin"""
+    if user.get("role") != "super_admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only an authorized Super Admin can edit the administrator name"
         )
     return user
 
@@ -255,6 +259,9 @@ class ReportResponse(BaseModel):
 
 class ReportStatusUpdate(BaseModel):
     status: str
+
+class AdminNameUpdateRequest(BaseModel):
+    name: str
 
 # ==================== SYNC DATABASE HELPERS ====================
 def create_report_sync(user_id, title, description, category, assigned_dept,
@@ -343,6 +350,7 @@ def login(request: Request, user: UserLogin):
         logger.info(f"Login success: {user.email} (role: {existing['role']})")
 
         department = existing.get('department') if existing['role'] == 'authority' else None
+        admin_name_edit_used = bool(existing.get('admin_name_edit_used', False))
 
         # ✅ Role-based token expiry
         access_token = create_access_token(
@@ -363,6 +371,7 @@ def login(request: Request, user: UserLogin):
             "email": existing['email'],
             "role": existing['role'],
             "department": department,
+            "admin_name_edit_used": admin_name_edit_used,
             "message": "Login successful"
         }
     except HTTPException:
@@ -376,14 +385,111 @@ def login(request: Request, user: UserLogin):
         if conn:
             conn.close()
 
+# ==================== ADMIN PROFILE & ONE-TIME NAME EDIT ====================
+
+@app.get("/admin/profile")
+def get_admin_profile(current_user: dict = Depends(get_current_user)):
+    """Fetch current admin profile including admin_name_edit_used flag from DB."""
+    conn = None
+    cur = None
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT id, name, email, role, department, admin_name_edit_used
+            FROM users WHERE id = %s
+        """, (current_user.get("id"),))
+        user = cur.fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        user["admin_name_edit_used"] = bool(user.get("admin_name_edit_used", False))
+        return user
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+@app.put("/admin/profile/name")
+def update_admin_name_once(
+    payload: AdminNameUpdateRequest,
+    current_user: dict = Depends(get_current_super_admin)
+):
+    """
+    Atomic one-time City Administrator name update.
+    Only Super Admin can call this. Rejects if admin_name_edit_used is already TRUE.
+    """
+    new_name = (payload.name or "").strip()
+    if not new_name:
+        raise HTTPException(status_code=400, detail="Name cannot be empty")
+    if len(new_name) > 100:
+        raise HTTPException(status_code=400, detail="Name is too long")
+
+    conn = None
+    cur = None
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+
+        # Atomic conditional update — prevents concurrent bypasses
+        cur.execute("""
+            UPDATE users
+            SET name = %s, admin_name_edit_used = TRUE
+            WHERE id = %s AND admin_name_edit_used = FALSE
+            RETURNING id, name, email, role, department, admin_name_edit_used
+        """, (new_name, current_user.get("id")))
+
+        updated = cur.fetchone()
+
+        if not updated:
+            conn.rollback()
+            cur.execute("SELECT admin_name_edit_used FROM users WHERE id = %s", (current_user.get("id"),))
+            row = cur.fetchone()
+            if row and row.get("admin_name_edit_used"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Administrator name has already been edited once and cannot be changed again"
+                )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unable to update administrator name"
+            )
+
+        conn.commit()
+        updated["admin_name_edit_used"] = bool(updated.get("admin_name_edit_used", True))
+        logger.info(f"Admin name updated once by user #{current_user.get('id')} → '{updated['name']}'")
+
+        return {
+            "id": updated["id"],
+            "name": updated["name"],
+            "email": updated["email"],
+            "role": updated["role"],
+            "department": updated.get("department"),
+            "admin_name_edit_used": updated["admin_name_edit_used"],
+            "message": "Administrator name updated successfully"
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        print(f"Error: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
 # ==================== PUBLIC ENDPOINTS (No Auth Required) ====================
 
 @app.get("/public/stats")
 def get_public_stats():
-    """
-    Public endpoint - returns only aggregate stats (no sensitive data).
-    Used by the app's welcome screen before login.
-    """
     conn = None
     cur = None
     try:
@@ -704,14 +810,15 @@ async def analyze_issue(
                 return {"success": False, "error": f"AI service error: {response.status_code}"}
     except Exception as e:
         return {"success": False, "error": str(e)}
+
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():
-    """Lightweight health endpoint for browser checks and uptime monitoring."""
     return {
         "status": "healthy",
         "service": "smart-city-backend",
         "environment": ENVIRONMENT,
     }
+
 @app.get("/ai/health")
 async def ai_health_check():
     try:
